@@ -3,10 +3,35 @@
 #include "NavigationFunctionalTest.h"
 #include "RecordDefinitions/ArgusActorRecord.h"
 #include "Kismet/GameplayStatics.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
+
+namespace
+{
+	const FName k_navigationOwnershipProbeRerunReason(TEXT("ArgusNavigationOwnershipProbe"));
+}
 
 ANavigationFunctionalTest::ANavigationFunctionalTest(const FObjectInitializer& ObjectInitializer) : Super(ObjectInitializer)
 {
 	TestLabel = k_testName;
+}
+
+void ANavigationFunctionalTest::BeginPlay()
+{
+	Super::BeginPlay();
+	m_isForcedPreparationTimeoutEnabled = FParse::Param(FCommandLine::Get(), TEXT("ArgusNavigationForcePreparationTimeout"));
+	m_isForcedTimeoutThenRerunEnabled = FParse::Param(FCommandLine::Get(), TEXT("ArgusNavigationForceTimeoutThenRerun"));
+	m_isOwnershipProbeEnabled = m_isForcedPreparationTimeoutEnabled || m_isForcedTimeoutThenRerunEnabled ||
+		FParse::Param(FCommandLine::Get(), TEXT("ArgusNavigationOwnershipProbe"));
+	if (m_isForcedPreparationTimeoutEnabled || m_isForcedTimeoutThenRerunEnabled)
+	{
+		PreparationTimeLimit = 0.25f;
+	}
+
+	if (m_isOwnershipProbeEnabled && !m_isForcedPreparationTimeoutEnabled)
+	{
+		AddRerun(k_navigationOwnershipProbeRerunReason);
+	}
 }
 
 void ANavigationFunctionalTest::EnsureArgusActorEntityBindings()
@@ -21,7 +46,7 @@ void ANavigationFunctionalTest::EnsureArgusActorEntityBindings()
 	ArgusEntity fixtureEntities[] = {m_argusActor->GetEntity(), m_goalEntityActor->GetEntity()};
 	const TCHAR* fixtureActorNames[] = {TEXT("m_argusActor"), TEXT("m_goalEntityActor")};
 	const bool needsEntityCreation[] = {!fixtureEntities[0], !fixtureEntities[1]};
-	if (!needsEntityCreation[0] && !needsEntityCreation[1])
+	if (!needsEntityCreation[0] && !needsEntityCreation[1] && !m_isOwnershipProbeEnabled)
 	{
 		return;
 	}
@@ -44,8 +69,83 @@ void ANavigationFunctionalTest::EnsureArgusActorEntityBindings()
 		return;
 	}
 
+	FArgusSystemsQuiescenceWindow window = BeginArgusSystemsQuiescence();
+	if (!window.m_canMutateECS)
+	{
+		m_fixtureSetupFailureMessage = TEXT("Navigation fixture could not quiesce the Argus systems worker before ECS creation.");
+		return;
+	}
+
+	if (m_isOwnershipProbeEnabled && GetCurrentRerunReason() != k_navigationOwnershipProbeRerunReason && !m_hasProbeSentinel)
+	{
+		ArgusEntity singletonEntity = ArgusEntity::GetSingletonEntity();
+		m_hasProbeSentinel = singletonEntity && CaptureEntityIdentitySnapshot(singletonEntity, m_probeSentinelIdentitySnapshot);
+		if (m_hasProbeSentinel)
+		{
+			m_probeSentinelEntityId = singletonEntity.GetId();
+		}
+		else
+		{
+			m_fixtureSetupFailureMessage = TEXT("Navigation ownership probe could not snapshot the pre-existing singleton sentinel.");
+		}
+	}
+
+	if (m_isOwnershipProbeEnabled && m_fixtureSetupFailureMessage.IsEmpty())
+	{
+		FActorSpawnParameters spawnParameters;
+		spawnParameters.ObjectFlags |= RF_Transient;
+		spawnParameters.Owner = this;
+		spawnParameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		m_probeOwnedActor = GetWorld()->SpawnActor<AArgusActor>
+		(
+			AArgusActor::StaticClass(),
+			FVector(0.0f, 0.0f, -10000.0f),
+			FRotator::ZeroRotator,
+			spawnParameters
+		);
+		ArgusEntity probeOwnedEntity = entityTemplate->MakeEntity();
+		if (!m_probeOwnedActor || !probeOwnedEntity || !TrackOwnedArgusEntity(probeOwnedEntity, m_probeOwnedActor))
+		{
+			if (probeOwnedEntity)
+			{
+				StopTrackingOwnedArgusEntity(probeOwnedEntity);
+				probeOwnedEntity.Destroy();
+			}
+			if (m_probeOwnedActor)
+			{
+				m_probeOwnedActor->Destroy();
+				m_probeOwnedActor = nullptr;
+			}
+			m_fixtureSetupFailureMessage = TEXT("Navigation ownership probe could not create its synchronized owned entity.");
+		}
+		else
+		{
+			TransformComponent* transformComponent = probeOwnedEntity.GetComponent<TransformComponent>();
+			TaskComponent* taskComponent = probeOwnedEntity.GetComponent<TaskComponent>();
+			if (!transformComponent || !taskComponent)
+			{
+				StopTrackingOwnedArgusEntity(probeOwnedEntity);
+				probeOwnedEntity.Destroy();
+				m_probeOwnedActor->Destroy();
+				m_probeOwnedActor = nullptr;
+				m_fixtureSetupFailureMessage = TEXT("Navigation ownership probe entity is missing required identity components.");
+			}
+			else
+			{
+				transformComponent->m_location = m_probeOwnedActor->GetActorLocation();
+				taskComponent->m_spawnedFromArgusActorRecordId = actorRecord->m_id;
+				m_probeOwnedActor->SetEntity(probeOwnedEntity);
+				if (!FinalizeOwnedArgusEntityIdentity(probeOwnedEntity))
+				{
+					m_fixtureSetupFailureMessage = TEXT("Navigation ownership probe could not finalize its owned entity identity.");
+				}
+				m_createdFixtureEntityIdsThisRun.Add(probeOwnedEntity.GetId());
+			}
+		}
+	}
+
 	bool createdEntities[] = {false, false};
-	for (int32 fixtureIndex = 0; fixtureIndex < UE_ARRAY_COUNT(fixtureActors); ++fixtureIndex)
+	for (int32 fixtureIndex = 0; fixtureIndex < UE_ARRAY_COUNT(fixtureActors) && m_fixtureSetupFailureMessage.IsEmpty(); ++fixtureIndex)
 	{
 		if (!needsEntityCreation[fixtureIndex])
 		{
@@ -63,6 +163,19 @@ void ANavigationFunctionalTest::EnsureArgusActorEntityBindings()
 			);
 			break;
 		}
+
+		// Ownership is recorded immediately after MakeEntity and before the entity is
+		// published to an actor or the systems driver can resume.
+		if (!TrackOwnedArgusEntity(fixtureEntities[fixtureIndex], fixtureActors[fixtureIndex].Get()))
+		{
+			m_fixtureSetupFailureMessage = FString::Printf
+			(
+				TEXT("Navigation fixture could not record synchronized ownership for %s."),
+				fixtureActorNames[fixtureIndex]
+			);
+			break;
+		}
+		m_createdFixtureEntityIdsThisRun.Add(fixtureEntities[fixtureIndex].GetId());
 
 		const TCHAR* missingComponentName = nullptr;
 		if (!fixtureEntities[fixtureIndex].GetComponent<TaskComponent>())
@@ -96,38 +209,55 @@ void ANavigationFunctionalTest::EnsureArgusActorEntityBindings()
 			);
 			break;
 		}
-	}
-
-	if (!m_fixtureSetupFailureMessage.IsEmpty())
-	{
-		for (int32 fixtureIndex = 0; fixtureIndex < UE_ARRAY_COUNT(fixtureEntities); ++fixtureIndex)
-		{
-			if (createdEntities[fixtureIndex] && fixtureEntities[fixtureIndex])
-			{
-				fixtureEntities[fixtureIndex].Destroy();
-			}
-		}
-		return;
-	}
-
-	for (int32 fixtureIndex = 0; fixtureIndex < UE_ARRAY_COUNT(fixtureActors); ++fixtureIndex)
-	{
-		if (!createdEntities[fixtureIndex])
-		{
-			continue;
-		}
 
 		TransformComponent* transformComponent = fixtureEntities[fixtureIndex].GetComponent<TransformComponent>();
 		TaskComponent* taskComponent = fixtureEntities[fixtureIndex].GetComponent<TaskComponent>();
 		transformComponent->m_location = fixtureActors[fixtureIndex]->GetActorLocation();
 		taskComponent->m_spawnedFromArgusActorRecordId = actorRecord->m_id;
 		fixtureActors[fixtureIndex]->SetEntity(fixtureEntities[fixtureIndex]);
+		if (!FinalizeOwnedArgusEntityIdentity(fixtureEntities[fixtureIndex]))
+		{
+			m_fixtureSetupFailureMessage = FString::Printf
+			(
+				TEXT("Navigation fixture could not finalize ownership identity for %s."),
+				fixtureActorNames[fixtureIndex]
+			);
+			break;
+		}
 	}
+
+	if (!m_fixtureSetupFailureMessage.IsEmpty())
+	{
+		for (int32 fixtureIndex = 0; fixtureIndex < UE_ARRAY_COUNT(fixtureEntities); ++fixtureIndex)
+		{
+			if (!createdEntities[fixtureIndex] || !fixtureEntities[fixtureIndex])
+			{
+				continue;
+			}
+
+			ArgusEntity actorEntity = fixtureActors[fixtureIndex]->GetEntity();
+			if (actorEntity && actorEntity.GetId() == fixtureEntities[fixtureIndex].GetId())
+			{
+				fixtureActors[fixtureIndex]->SetEntity(ArgusEntity::k_emptyEntity);
+			}
+			StopTrackingOwnedArgusEntity(fixtureEntities[fixtureIndex]);
+			fixtureEntities[fixtureIndex].Destroy();
+		}
+		m_createdFixtureEntityIdsThisRun.Reset();
+	}
+
+	EndArgusSystemsQuiescence(window);
 }
 
 void ANavigationFunctionalTest::PrepareTest()
 {
+	if (GetCurrentRerunReason() == k_navigationOwnershipProbeRerunReason)
+	{
+		VerifySequentialCleanupBeforeRerun();
+	}
+
 	Super::PrepareTest();
+	m_createdFixtureEntityIdsThisRun.Reset();
 	EnsureArgusActorEntityBindings();
 }
 
@@ -139,7 +269,19 @@ bool ANavigationFunctionalTest::IsReady_Implementation()
 		return false;
 	}
 
+	if (ShouldForcePreparationTimeout())
+	{
+		m_testFailedMessage = TEXT("Navigation ownership probe intentionally forced a preparation timeout.");
+		return false;
+	}
+
 	return !UpdateReadinessFailureMessage();
+}
+
+bool ANavigationFunctionalTest::ShouldForcePreparationTimeout() const
+{
+	return m_isForcedPreparationTimeoutEnabled ||
+		(m_isForcedTimeoutThenRerunEnabled && GetCurrentRerunReason() != k_navigationOwnershipProbeRerunReason);
 }
 
 void ANavigationFunctionalTest::OnTimeout()
@@ -147,11 +289,93 @@ void ANavigationFunctionalTest::OnTimeout()
 	if (!IsReady_Implementation())
 	{
 		FinishTest(EFunctionalTestResult::Failed, *m_testFailedMessage);
-		ExitArgusFunctionalTest(false);
+		ExitArgusFunctionalTest();
 		return;
 	}
 
 	Super::OnTimeout();
+}
+
+void ANavigationFunctionalTest::ExitArgusFunctionalTest()
+{
+	Super::ExitArgusFunctionalTest();
+	ReportOwnedCleanupForCurrentRun();
+}
+
+void ANavigationFunctionalTest::VerifySequentialCleanupBeforeRerun()
+{
+	FArgusSystemsQuiescenceWindow window = BeginArgusSystemsQuiescence();
+	bool ownedIdentitiesAreAbsent = window.m_canMutateECS;
+	if (window.m_canMutateECS)
+	{
+		for (const FOwnedArgusEntityCleanupReceipt& receipt : GetLastOwnedEntityCleanupReceipts())
+		{
+			ownedIdentitiesAreAbsent &= !DoesEntityMatchIdentitySnapshot(receipt.m_entityId, receipt.m_identitySnapshot);
+		}
+	}
+
+	const bool sentinelWasPreserved = window.m_canMutateECS && m_hasProbeSentinel &&
+		DoesEntityMatchIdentitySnapshot(m_probeSentinelEntityId, m_probeSentinelIdentitySnapshot);
+	const bool didSequentialProbePass = ownedIdentitiesAreAbsent && sentinelWasPreserved &&
+		!GetLastOwnedEntityCleanupReceipts().IsEmpty();
+	LogMessage(FString::Printf
+	(
+		TEXT("ARGUS_NAV_OWNERSHIP_PROBE sequential_same_world=%s owned_identity_absent=%s sentinel_preserved=%s receipts=%d"),
+		didSequentialProbePass ? TEXT("PASS") : TEXT("FAIL"),
+		ownedIdentitiesAreAbsent ? TEXT("true") : TEXT("false"),
+		sentinelWasPreserved ? TEXT("true") : TEXT("false"),
+		GetLastOwnedEntityCleanupReceipts().Num()
+	));
+
+	if (!didSequentialProbePass)
+	{
+		AddError(TEXT("Navigation ownership probe detected cross-test ECS leakage or sentinel damage."));
+	}
+	EndArgusSystemsQuiescence(window);
+}
+
+void ANavigationFunctionalTest::ReportOwnedCleanupForCurrentRun()
+{
+	if (!m_isOwnershipProbeEnabled || m_createdFixtureEntityIdsThisRun.IsEmpty())
+	{
+		return;
+	}
+
+	FArgusSystemsQuiescenceWindow window = BeginArgusSystemsQuiescence();
+	bool ownedIdentitiesAreAbsent = window.m_canMutateECS;
+	if (window.m_canMutateECS)
+	{
+		for (const FOwnedArgusEntityCleanupReceipt& receipt : GetLastOwnedEntityCleanupReceipts())
+		{
+			ownedIdentitiesAreAbsent &= !DoesEntityMatchIdentitySnapshot(receipt.m_entityId, receipt.m_identitySnapshot);
+		}
+	}
+	const bool sentinelWasPreserved = window.m_canMutateECS && m_hasProbeSentinel &&
+		DoesEntityMatchIdentitySnapshot(m_probeSentinelEntityId, m_probeSentinelIdentitySnapshot);
+	const bool receiptCountMatches = GetLastOwnedEntityCleanupReceipts().Num() == m_createdFixtureEntityIdsThisRun.Num();
+	const bool didCleanupPass = ownedIdentitiesAreAbsent && sentinelWasPreserved && receiptCountMatches;
+	LogMessage(FString::Printf
+	(
+		TEXT("ARGUS_NAV_OWNERSHIP_PROBE cleanup=%s forced_timeout=%s owned_identity_absent=%s sentinel_preserved=%s receipts=%d expected=%d"),
+		didCleanupPass ? TEXT("PASS") : TEXT("FAIL"),
+		ShouldForcePreparationTimeout() ? TEXT("true") : TEXT("false"),
+		ownedIdentitiesAreAbsent ? TEXT("true") : TEXT("false"),
+		sentinelWasPreserved ? TEXT("true") : TEXT("false"),
+		GetLastOwnedEntityCleanupReceipts().Num(),
+		m_createdFixtureEntityIdsThisRun.Num()
+	));
+
+	if (!didCleanupPass)
+	{
+		AddError(TEXT("Navigation ownership probe cleanup did not preserve explicit ownership boundaries."));
+	}
+	EndArgusSystemsQuiescence(window);
+	if (m_probeOwnedActor)
+	{
+		m_probeOwnedActor->Destroy();
+		m_probeOwnedActor = nullptr;
+	}
+	m_createdFixtureEntityIdsThisRun.Reset();
 }
 
 bool ANavigationFunctionalTest::UpdateReadinessFailureMessage()
