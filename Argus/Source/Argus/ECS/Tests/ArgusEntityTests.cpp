@@ -2,6 +2,8 @@
 
 #include "ArgusEntity.h"
 #include "ArgusTesting.h"
+#include "Serialization/BufferArchive.h"
+#include "Serialization/MemoryReader.h"
 #include "Misc/AutomationTest.h"
 
 #if WITH_AUTOMATION_TESTS
@@ -973,6 +975,104 @@ bool ArgusEntityDestroyEntityTest::RunTest(const FString& Parameters)
 
 	ArgusEntity::DestroyEntity(entity);
 	ArgusEntity::DestroyEntity(ArgusECSConstants::k_maxEntities);
+
+	ArgusTesting::EndArgusTest();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(ArgusEntityGenerationOwnershipTest, "Argus.ECS.Entity.GenerationOwnership", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::SmokeFilter)
+bool ArgusEntityGenerationOwnershipTest::RunTest(const FString& Parameters)
+{
+	const uint16 reusedEntityId = 500u;
+	ArgusTesting::StartArgusTest();
+
+	ArgusEntity originalEntity = ArgusEntity::CreateEntity(reusedEntityId);
+	ArgusEntity staleEntity = originalEntity;
+	originalEntity.AddComponent<HealthComponent>();
+	originalEntity.Destroy();
+
+	AddExpectedErrorPlain
+	(
+		FString::Printf
+		(
+			TEXT("Attempting to destroy an %s that doesn't exist."),
+			ARGUS_NAMEOF(ArgusEntity)
+		),
+		EAutomationExpectedMessageFlags::Contains,
+		2
+	);
+	originalEntity.Destroy();
+
+	ArgusEntity replacementEntity = ArgusEntity::CreateEntity(reusedEntityId);
+	HealthComponent* replacementHealth = replacementEntity.AddComponent<HealthComponent>();
+
+	TestEqual(TEXT("A recreated entity reuses the requested numeric ID."), replacementEntity.GetId(), staleEntity.GetId());
+	TestTrue(TEXT("A recreated entity receives a different generation."), replacementEntity.GetGeneration() != staleEntity.GetGeneration());
+	TestFalse(TEXT("A stale same-ID handle fails its validity check."), staleEntity);
+	TestNull(TEXT("A stale same-ID handle cannot access the replacement's components."), staleEntity.GetComponent<HealthComponent>());
+	TestNull(TEXT("A stale same-ID handle cannot add components to the replacement."), staleEntity.AddComponent<TaskComponent>());
+
+	staleEntity.Destroy();
+	TestTrue(TEXT("Destroying a stale same-ID handle leaves the replacement alive."), replacementEntity);
+	TestEqual(TEXT("Destroying a stale handle preserves the replacement component."), replacementEntity.GetComponent<HealthComponent>(), replacementHealth);
+
+	ArgusTesting::EndArgusTest();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(ArgusEntityGenerationSerializationTest, "Argus.ECS.Entity.GenerationSerialization.Current", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::SmokeFilter)
+bool ArgusEntityGenerationSerializationTest::RunTest(const FString& Parameters)
+{
+	const uint16 serializedEntityId = 600u;
+	ArgusTesting::StartArgusTest();
+
+	ArgusEntity serializedEntity = ArgusEntity::CreateEntity(serializedEntityId);
+	serializedEntity.AddComponent<HealthComponent>();
+	const uint32 serializedGeneration = serializedEntity.GetGeneration();
+
+	FBufferArchive serializedState;
+	ArgusEntity::Serialize(serializedState);
+	ArgusEntity::FlushAllEntities();
+
+	FMemoryReader reader(serializedState);
+	reader.SetCustomVersions(serializedState.GetCustomVersions());
+	ArgusEntity::Serialize(reader);
+	ArgusEntity restoredEntity = ArgusEntity::RetrieveEntity(serializedEntityId);
+
+	TestTrue(TEXT("A generation-aware save restores the entity."), restoredEntity);
+	TestEqual(TEXT("A generation-aware save restores the serialized generation."), restoredEntity.GetGeneration(), serializedGeneration);
+	TestEqual(TEXT("A generation-aware save restores the same identity receipt."), restoredEntity, serializedEntity);
+	TestNotNull(TEXT("A generation-aware save restores the entity's components."), restoredEntity.GetComponent<HealthComponent>());
+
+	ArgusTesting::EndArgusTest();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(ArgusEntityLegacyGenerationSerializationTest, "Argus.ECS.Entity.GenerationSerialization.Legacy", EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::SmokeFilter)
+bool ArgusEntityLegacyGenerationSerializationTest::RunTest(const FString& Parameters)
+{
+	const FGuid argusEntityCustomVersionGuid(0xF6220F9A, 0x58E649D4, 0xA2BB8358, 0x50A3EFC1);
+	const uint16 serializedEntityId = 601u;
+	ArgusTesting::StartArgusTest();
+
+	ArgusEntity preLoadHandle = ArgusEntity::CreateEntity(serializedEntityId);
+	preLoadHandle.AddComponent<HealthComponent>();
+
+	FBufferArchive legacyState;
+	legacyState.SetCustomVersion(argusEntityCustomVersionGuid, 0, TEXT("ArgusEntityVersion"));
+	legacyState.SetShouldSkipUpdateCustomVersion(true);
+	ArgusEntity::Serialize(legacyState);
+	ArgusEntity::FlushAllEntities();
+
+	FMemoryReader reader(legacyState);
+	reader.SetCustomVersions(legacyState.GetCustomVersions());
+	ArgusEntity::Serialize(reader);
+	ArgusEntity restoredLegacyEntity = ArgusEntity::RetrieveEntity(serializedEntityId);
+
+	TestFalse(TEXT("A pre-load handle cannot alias an entity restored from a legacy save."), preLoadHandle);
+	TestTrue(TEXT("A legacy save restores its live entity with a migrated generation."), restoredLegacyEntity);
+	TestTrue(TEXT("A legacy save assigns a nonzero generation."), restoredLegacyEntity.GetGeneration() != 0u);
+	TestNotNull(TEXT("A legacy save restores the entity's components."), restoredLegacyEntity.GetComponent<HealthComponent>());
 
 	ArgusTesting::EndArgusTest();
 	return true;

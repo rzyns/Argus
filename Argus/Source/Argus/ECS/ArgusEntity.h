@@ -14,12 +14,14 @@ class ArgusEntity
 {
 private:
 	static TBitArray<ArgusContainerAllocator<ArgusECSConstants::k_numBitBuckets> > s_takenEntityIds;
+	static TArray<uint32> s_entityGenerations;
 
 public:
 	static int32			FindFromEntityBitArray(bool status, int32 index) { return s_takenEntityIds.FindFrom(status, index); }
 	static void				FlushAllEntities();
 	static void				Serialize(FArchive& archive);
 	static bool				DoesEntityExist(uint16 id);
+	static bool				DoesEntityExist(uint16 id, uint32 generation);
 	static bool				IsReservedEntityId(uint16 id);
 	static uint16			GetHighestNonReservedEntityId();
 	static ArgusEntity		CreateEntity(uint16 lowestId = 0u);
@@ -44,12 +46,13 @@ private:
 	static BITMASK_ETeam s_teamsForIteration;
 	
 public:
-	FORCEINLINE ArgusEntity(const ArgusEntity& other) { m_id = other.GetId(); };
+	FORCEINLINE ArgusEntity(const ArgusEntity& other) : m_id(other.m_id), m_generation(other.m_generation) {};
 	ArgusEntity& operator=(const ArgusEntity& other);
 	bool operator==(const ArgusEntity& other) const;
 	operator bool() const;
 
 	FORCEINLINE uint16	GetId() const { return m_id; };
+	FORCEINLINE uint32	GetGeneration() const { return m_generation; };
 	bool				IsKillable() const;
 	bool				IsAlive() const;
 	bool				IsMoveable() const;
@@ -77,18 +80,30 @@ public:
 	template<class ArgusComponent>
 	inline ArgusComponent* GetComponent() const
 	{
+		if (!*this)
+		{
+			return nullptr;
+		}
 		return ArgusComponentRegistry::GetComponent<ArgusComponent>(m_id);
 	}
 
 	template<class ArgusComponent>
 	inline ArgusComponent* AddComponent() const
 	{
+		if (!*this)
+		{
+			return nullptr;
+		}
 		return ArgusComponentRegistry::AddComponent<ArgusComponent>(m_id);
 	}
 
 	template<class ArgusComponent>
 	inline ArgusComponent* GetOrAddComponent() const
 	{
+		if (!*this)
+		{
+			return nullptr;
+		}
 		return ArgusComponentRegistry::GetOrAddComponent<ArgusComponent>(m_id);
 	}
 
@@ -96,7 +111,8 @@ public:
 
 private:
 	ArgusEntity();
-	ArgusEntity(uint16 id);
+	ArgusEntity(uint16 id, uint32 generation);
 
 	uint16 m_id;
+	uint32 m_generation;
 };

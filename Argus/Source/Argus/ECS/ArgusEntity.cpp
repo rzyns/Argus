@@ -5,9 +5,43 @@
 #include "ArgusStaticData.h"
 #include "Systems/CombatSystems.h"
 #include "Systems/TargetingSystems.h"
+#include "Serialization/CustomVersion.h"
+
+namespace
+{
+	struct FArgusEntityCustomVersion
+	{
+		enum Type
+		{
+			BeforeGenerationOwnership = 0,
+			GenerationOwnership,
+			LatestVersion = GenerationOwnership
+		};
+
+		static const FGuid GUID;
+	};
+
+	const FGuid FArgusEntityCustomVersion::GUID(0xF6220F9A, 0x58E649D4, 0xA2BB8358, 0x50A3EFC1);
+	FCustomVersionRegistration GRegisterArgusEntityCustomVersion
+	(
+		FArgusEntityCustomVersion::GUID,
+		FArgusEntityCustomVersion::LatestVersion,
+		TEXT("ArgusEntityVersion")
+	);
+
+	void AdvanceGeneration(uint32& generation)
+	{
+		++generation;
+		if (generation == 0u)
+		{
+			++generation;
+		}
+	}
+}
 
 const ArgusEntity ArgusEntity::k_emptyEntity = ArgusEntity();
 TBitArray<ArgusContainerAllocator<ArgusECSConstants::k_numBitBuckets> > ArgusEntity::s_takenEntityIds;
+TArray<uint32> ArgusEntity::s_entityGenerations;
 
 uint16 ArgusEntity::s_lowestTakenEntityId = ArgusECSConstants::k_maxEntities;
 uint16 ArgusEntity::s_highestTakenEntityId = 0u;
@@ -19,6 +53,10 @@ void ArgusEntity::FlushAllEntities()
 	ArgusComponentRegistry::FlushAllComponents();
 	s_takenEntityIds.Reset();
 	s_takenEntityIds.SetNum(ArgusECSConstants::k_maxEntities, false);
+	if (s_entityGenerations.Num() != ArgusECSConstants::k_maxEntities)
+	{
+		s_entityGenerations.SetNumZeroed(ArgusECSConstants::k_maxEntities);
+	}
 	s_lowestTakenEntityId = ArgusECSConstants::k_maxEntities;
 	s_highestTakenEntityId = 0u;
 	s_teamsForIteration = 0u;
@@ -27,13 +65,51 @@ void ArgusEntity::FlushAllEntities()
 void ArgusEntity::Serialize(FArchive& archive)
 {
 	ARGUS_TRACE(ArgusEntity::Serialize);
+	archive.UsingCustomVersion(FArgusEntityCustomVersion::GUID);
 
 	archive << s_lowestTakenEntityId;
 	archive << s_highestTakenEntityId;
 	archive << s_teamsForIteration;
 	s_takenEntityIds.Serialize(archive);
+	const bool archiveHasGenerationOwnership =
+		archive.CustomVer(FArgusEntityCustomVersion::GUID) >= FArgusEntityCustomVersion::GenerationOwnership;
+	if (archiveHasGenerationOwnership)
+	{
+		archive << s_entityGenerations;
+		if (archive.IsLoading())
+		{
+			bool generationsAreValid = s_entityGenerations.Num() == ArgusECSConstants::k_maxEntities;
+			for (uint16 id = 0u; generationsAreValid && id < ArgusECSConstants::k_maxEntities; ++id)
+			{
+				generationsAreValid = !s_takenEntityIds[id] || s_entityGenerations[id] != 0u;
+			}
+			if (!generationsAreValid)
+			{
+				archive.SetError();
+				FlushAllEntities();
+				return;
+			}
+		}
+	}
 
 	ArgusComponentRegistry::Serialize(archive);
+
+	if (archive.IsLoading() && !archiveHasGenerationOwnership)
+	{
+		// Legacy saves predate generation receipts. Preserve the local counters and
+		// advance every loaded live slot so pre-load handles cannot alias loaded state.
+		if (s_entityGenerations.Num() != ArgusECSConstants::k_maxEntities)
+		{
+			s_entityGenerations.SetNumZeroed(ArgusECSConstants::k_maxEntities);
+		}
+		for (uint16 id = 0u; id < ArgusECSConstants::k_maxEntities; ++id)
+		{
+			if (s_takenEntityIds[id])
+			{
+				AdvanceGeneration(s_entityGenerations[id]);
+			}
+		}
+	}
 }
 
 bool ArgusEntity::DoesEntityExist(uint16 id)
@@ -44,6 +120,12 @@ bool ArgusEntity::DoesEntityExist(uint16 id)
 	}
 
 	return s_takenEntityIds[id];
+}
+
+bool ArgusEntity::DoesEntityExist(uint16 id, uint32 generation)
+{
+	return generation != 0u && DoesEntityExist(id) &&
+		s_entityGenerations.IsValidIndex(id) && s_entityGenerations[id] == generation;
 }
 
 bool ArgusEntity::IsReservedEntityId(uint16 id)
@@ -73,6 +155,12 @@ ArgusEntity ArgusEntity::CreateEntity(uint16 lowestId)
 	}
 
 	s_takenEntityIds[id] = true;
+	if (s_entityGenerations.Num() != ArgusECSConstants::k_maxEntities)
+	{
+		s_entityGenerations.SetNumZeroed(ArgusECSConstants::k_maxEntities);
+	}
+	uint32& generation = s_entityGenerations[id];
+	AdvanceGeneration(generation);
 
 	if (!IsReservedEntityId(id))
 	{
@@ -86,7 +174,7 @@ ArgusEntity ArgusEntity::CreateEntity(uint16 lowestId)
 		}
 	}
 
-	return ArgusEntity(id);
+	return ArgusEntity(id, generation);
 }
 
 void ArgusEntity::DestroyEntity(ArgusEntity& entityToDestroy)
@@ -97,7 +185,7 @@ void ArgusEntity::DestroyEntity(ArgusEntity& entityToDestroy)
 		return;
 	}
 
-	uint16 entityToDestoryId = entityToDestroy.GetId();
+	const uint16 entityToDestoryId = entityToDestroy.GetId();
 	s_takenEntityIds[entityToDestoryId] = false;
 	ArgusComponentRegistry::RemoveComponentsForEntity(entityToDestoryId);
 
@@ -149,7 +237,7 @@ ArgusEntity ArgusEntity::RetrieveEntity(uint16 id)
 {
 	if (id < ArgusECSConstants::k_maxEntities && s_takenEntityIds[id])
 	{
-		return ArgusEntity(id);
+		return ArgusEntity(id, s_entityGenerations[id]);
 	}
 
 	return ArgusEntity::k_emptyEntity;
@@ -217,25 +305,26 @@ bool ArgusEntity::IsTeamRegistered(ETeam team)
 
 ArgusEntity& ArgusEntity::operator=(const ArgusEntity& other)
 {
-	m_id = other.GetId();
+	m_id = other.m_id;
+	m_generation = other.m_generation;
 	return *this;
 }
 
 bool ArgusEntity::operator==(const ArgusEntity& other) const
 {
-	return m_id == other.GetId();
+	return m_id == other.m_id && m_generation == other.m_generation;
 }
 
 ArgusEntity::operator bool() const
 {
-	return DoesEntityExist(m_id);
+	return DoesEntityExist(m_id, m_generation);
 }
 
-ArgusEntity::ArgusEntity() : m_id(ArgusECSConstants::k_maxEntities)
+ArgusEntity::ArgusEntity() : m_id(ArgusECSConstants::k_maxEntities), m_generation(0u)
 {
 }
 
-ArgusEntity::ArgusEntity(uint16 id) : m_id(id)
+ArgusEntity::ArgusEntity(uint16 id, uint32 generation) : m_id(id), m_generation(generation)
 {
 }
 
@@ -271,7 +360,7 @@ bool ArgusEntity::IsMoveable() const
 
 bool ArgusEntity::IsSelected() const
 {
-	const ArgusEntity singletonEntity = ArgusECSConstants::k_singletonEntityId;
+	const ArgusEntity singletonEntity = GetSingletonEntity();
 	if (!singletonEntity)
 	{
 		return false;
