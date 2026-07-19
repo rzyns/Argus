@@ -78,13 +78,9 @@ void ANavigationFunctionalTest::EnsureArgusActorEntityBindings()
 
 	if (m_isOwnershipProbeEnabled && GetCurrentRerunReason() != k_navigationOwnershipProbeRerunReason && !m_hasProbeSentinel)
 	{
-		ArgusEntity singletonEntity = ArgusEntity::GetSingletonEntity();
-		m_hasProbeSentinel = singletonEntity && CaptureEntityIdentitySnapshot(singletonEntity, m_probeSentinelIdentitySnapshot);
-		if (m_hasProbeSentinel)
-		{
-			m_probeSentinelEntityId = singletonEntity.GetId();
-		}
-		else
+		m_probeSentinelEntity = ArgusEntity::GetSingletonEntity();
+		m_hasProbeSentinel = !!m_probeSentinelEntity;
+		if (!m_hasProbeSentinel)
 		{
 			m_fixtureSetupFailureMessage = TEXT("Navigation ownership probe could not snapshot the pre-existing singleton sentinel.");
 		}
@@ -139,7 +135,7 @@ void ANavigationFunctionalTest::EnsureArgusActorEntityBindings()
 				{
 					m_fixtureSetupFailureMessage = TEXT("Navigation ownership probe could not finalize its owned entity identity.");
 				}
-				m_createdFixtureEntityIdsThisRun.Add(probeOwnedEntity.GetId());
+				m_createdFixtureEntitiesThisRun.Add(probeOwnedEntity);
 			}
 		}
 	}
@@ -175,7 +171,7 @@ void ANavigationFunctionalTest::EnsureArgusActorEntityBindings()
 			);
 			break;
 		}
-		m_createdFixtureEntityIdsThisRun.Add(fixtureEntities[fixtureIndex].GetId());
+		m_createdFixtureEntitiesThisRun.Add(fixtureEntities[fixtureIndex]);
 
 		const TCHAR* missingComponentName = nullptr;
 		if (!fixtureEntities[fixtureIndex].GetComponent<TaskComponent>())
@@ -236,14 +232,14 @@ void ANavigationFunctionalTest::EnsureArgusActorEntityBindings()
 			}
 
 			ArgusEntity actorEntity = fixtureActors[fixtureIndex]->GetEntity();
-			if (actorEntity && actorEntity.GetId() == fixtureEntities[fixtureIndex].GetId())
+			if (actorEntity == fixtureEntities[fixtureIndex])
 			{
 				fixtureActors[fixtureIndex]->SetEntity(ArgusEntity::k_emptyEntity);
 			}
 			StopTrackingOwnedArgusEntity(fixtureEntities[fixtureIndex]);
 			fixtureEntities[fixtureIndex].Destroy();
 		}
-		m_createdFixtureEntityIdsThisRun.Reset();
+		m_createdFixtureEntitiesThisRun.Reset();
 	}
 
 	EndArgusSystemsQuiescence(window);
@@ -257,7 +253,7 @@ void ANavigationFunctionalTest::PrepareTest()
 	}
 
 	Super::PrepareTest();
-	m_createdFixtureEntityIdsThisRun.Reset();
+	m_createdFixtureEntitiesThisRun.Reset();
 	EnsureArgusActorEntityBindings();
 }
 
@@ -310,12 +306,12 @@ void ANavigationFunctionalTest::VerifySequentialCleanupBeforeRerun()
 	{
 		for (const FOwnedArgusEntityCleanupReceipt& receipt : GetLastOwnedEntityCleanupReceipts())
 		{
-			ownedIdentitiesAreAbsent &= !DoesEntityMatchIdentitySnapshot(receipt.m_entityId, receipt.m_identitySnapshot);
+			ownedIdentitiesAreAbsent &= !receipt.m_entity;
 		}
 	}
 
 	const bool sentinelWasPreserved = window.m_canMutateECS && m_hasProbeSentinel &&
-		DoesEntityMatchIdentitySnapshot(m_probeSentinelEntityId, m_probeSentinelIdentitySnapshot);
+		m_probeSentinelEntity;
 	const bool didSequentialProbePass = ownedIdentitiesAreAbsent && sentinelWasPreserved &&
 		!GetLastOwnedEntityCleanupReceipts().IsEmpty();
 	LogMessage(FString::Printf
@@ -336,7 +332,7 @@ void ANavigationFunctionalTest::VerifySequentialCleanupBeforeRerun()
 
 void ANavigationFunctionalTest::ReportOwnedCleanupForCurrentRun()
 {
-	if (!m_isOwnershipProbeEnabled || m_createdFixtureEntityIdsThisRun.IsEmpty())
+	if (!m_isOwnershipProbeEnabled || m_createdFixtureEntitiesThisRun.IsEmpty())
 	{
 		return;
 	}
@@ -347,12 +343,12 @@ void ANavigationFunctionalTest::ReportOwnedCleanupForCurrentRun()
 	{
 		for (const FOwnedArgusEntityCleanupReceipt& receipt : GetLastOwnedEntityCleanupReceipts())
 		{
-			ownedIdentitiesAreAbsent &= !DoesEntityMatchIdentitySnapshot(receipt.m_entityId, receipt.m_identitySnapshot);
+			ownedIdentitiesAreAbsent &= !receipt.m_entity;
 		}
 	}
 	const bool sentinelWasPreserved = window.m_canMutateECS && m_hasProbeSentinel &&
-		DoesEntityMatchIdentitySnapshot(m_probeSentinelEntityId, m_probeSentinelIdentitySnapshot);
-	const bool receiptCountMatches = GetLastOwnedEntityCleanupReceipts().Num() == m_createdFixtureEntityIdsThisRun.Num();
+		m_probeSentinelEntity;
+	const bool receiptCountMatches = GetLastOwnedEntityCleanupReceipts().Num() == m_createdFixtureEntitiesThisRun.Num();
 	const bool didCleanupPass = ownedIdentitiesAreAbsent && sentinelWasPreserved && receiptCountMatches;
 	LogMessage(FString::Printf
 	(
@@ -362,7 +358,7 @@ void ANavigationFunctionalTest::ReportOwnedCleanupForCurrentRun()
 		ownedIdentitiesAreAbsent ? TEXT("true") : TEXT("false"),
 		sentinelWasPreserved ? TEXT("true") : TEXT("false"),
 		GetLastOwnedEntityCleanupReceipts().Num(),
-		m_createdFixtureEntityIdsThisRun.Num()
+		m_createdFixtureEntitiesThisRun.Num()
 	));
 
 	if (!didCleanupPass)
@@ -375,7 +371,7 @@ void ANavigationFunctionalTest::ReportOwnedCleanupForCurrentRun()
 		m_probeOwnedActor->Destroy();
 		m_probeOwnedActor = nullptr;
 	}
-	m_createdFixtureEntityIdsThisRun.Reset();
+	m_createdFixtureEntitiesThisRun.Reset();
 }
 
 bool ANavigationFunctionalTest::UpdateReadinessFailureMessage()

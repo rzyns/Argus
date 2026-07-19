@@ -60,9 +60,8 @@ private:
 	FVector m_waypoint1 = FVector::ZeroVector;
 	FVector m_waypoint2 = FVector::ZeroVector;
 	FString m_fixtureSetupFailureMessage = FString();
-	TArray<uint16> m_createdFixtureEntityIdsThisRun;
-	TArray<uint8> m_probeSentinelIdentitySnapshot;
-	uint16 m_probeSentinelEntityId = 0u;
+	TArray<ArgusEntity> m_createdFixtureEntitiesThisRun;
+	ArgusEntity m_probeSentinelEntity = ArgusEntity::k_emptyEntity;
 	UPROPERTY(Transient)
 	TObjectPtr<AArgusActor> m_probeOwnedActor = nullptr;
 	bool m_hasProbeSentinel = false;

@@ -24,12 +24,6 @@ namespace
 		}
 	}
 
-	template<typename ComponentType>
-	void AppendComponentPresence(ArgusEntity entity, FArchive& archive)
-	{
-		uint8 isPresent = entity.GetComponent<ComponentType>() ? 1u : 0u;
-		archive << isPresent;
-	}
 
 #define ARGUS_FOR_EACH_COMPONENT(OPERATION) \
 	OPERATION(AbilityComponent) \
@@ -87,62 +81,6 @@ namespace
 		return true;
 	}
 
-	bool BuildEntityIdentitySnapshot(ArgusEntity entity, TArray<uint8>& outSnapshot)
-	{
-		outSnapshot.Reset();
-		if (!entity)
-		{
-			return false;
-		}
-
-		FBufferArchive archive;
-#define APPEND_COMPONENT_PRESENCE(ComponentType) AppendComponentPresence<ComponentType>(entity, archive);
-		ARGUS_FOR_EACH_COMPONENT(APPEND_COMPONENT_PRESENCE)
-#undef APPEND_COMPONENT_PRESENCE
-
-		// Navigation systems legitimately change paths, targets, locations, velocities,
-		// and task states. The fields below are the stable, creation-time identity
-		// portion of the complete component snapshot: component shape plus immutable
-		// template/record and tuning values.
-		if (const TaskComponent* task = entity.GetComponent<TaskComponent>())
-		{
-			uint32 actorRecordId = task->m_spawnedFromArgusActorRecordId;
-			archive << actorRecordId;
-		}
-		if (const IdentityComponent* identity = entity.GetComponent<IdentityComponent>())
-		{
-			uint32 factionId = identity->m_factionId;
-			uint8 team = static_cast<uint8>(identity->m_team);
-			archive << factionId;
-			archive << team;
-		}
-		if (const TargetingComponent* targeting = entity.GetComponent<TargetingComponent>())
-		{
-			float meleeRange = targeting->m_meleeRange;
-			float rangedRange = targeting->m_rangedRange;
-			float sightRange = targeting->m_sightRange;
-			archive << meleeRange;
-			archive << rangedRange;
-			archive << sightRange;
-		}
-		if (const TransformComponent* transform = entity.GetComponent<TransformComponent>())
-		{
-			float radius = transform->m_radius;
-			uint8 flightCapability = static_cast<uint8>(transform->m_flightCapability);
-			archive << radius;
-			archive << flightCapability;
-		}
-		if (const VelocityComponent* velocity = entity.GetComponent<VelocityComponent>())
-		{
-			float desiredSpeed = velocity->m_desiredSpeedUnitsPerSecond;
-			float desiredFlightSpeed = velocity->m_desiredFlightSpeedUnitsPerSecond;
-			archive << desiredSpeed;
-			archive << desiredFlightSpeed;
-		}
-
-		outSnapshot.Append(archive.GetData(), archive.Num());
-		return true;
-	}
 
 	uint32 HashFullEntityState(const TArray<uint8>& snapshot)
 	{
@@ -164,6 +102,7 @@ void AArgusFunctionalTest::BeginPlay()
 	UWorld* world = GetWorld();
 	if (AGameModeBase* gameMode = world ? world->GetAuthGameMode() : nullptr)
 	{
+		m_argusSystemsDriver = gameMode;
 		AddTickPrerequisiteActor(gameMode);
 	}
 
@@ -350,20 +289,27 @@ AArgusFunctionalTest::FArgusSystemsQuiescenceWindow AArgusFunctionalTest::BeginA
 
 	UWorld* world = GetWorld();
 	AGameModeBase* systemsDriver = world ? world->GetAuthGameMode() : nullptr;
-	if (systemsDriver)
+	if (!systemsDriver)
 	{
-		window.m_systemsDriver = systemsDriver;
-		window.m_restoreSystemsDriverTick = systemsDriver->IsActorTickEnabled();
-		if (window.m_restoreSystemsDriverTick)
-		{
-			systemsDriver->SetActorTickEnabled(false);
-		}
+		systemsDriver = m_argusSystemsDriver.Get();
+	}
+	if (!systemsDriver)
+	{
+		UE_LOG(LogTemp, Error, TEXT("Argus Functional Test could not prove systems-thread quiescence without its systems driver."));
+		return window;
+	}
+
+	window.m_systemsDriver = systemsDriver;
+	window.m_restoreSystemsDriverTick = systemsDriver->IsActorTickEnabled();
+	if (window.m_restoreSystemsDriverTick)
+	{
+		systemsDriver->SetActorTickEnabled(false);
 	}
 
 	// This executes on the game thread. ArgusGameModeBase::Tick cannot be active on
-	// the same thread, and its implementation waits for ArgusSystemsThread before
-	// returning. Disabling its tick therefore prevents redispatch while this window
-	// is open and proves worker quiescence for Tick, timeout, CleanUp, and EndPlay.
+	// the same thread, and its implementation joins ArgusSystemsThread before it
+	// returns. Disabling the retained systems driver prevents redispatch while this
+	// window is open, including timeout, CleanUp, and EndPlay entry points.
 	m_argusSystemsQuiescenceDepth = 1;
 	window.m_canMutateECS = true;
 	return window;
@@ -397,21 +343,19 @@ bool AArgusFunctionalTest::TrackOwnedArgusEntity(ArgusEntity entity, AArgusActor
 		return false;
 	}
 
-	const uint16 entityId = entity.GetId();
-	if (m_ownedArgusEntities.ContainsByPredicate([entityId](const FOwnedArgusEntity& ownedEntity)
+	if (m_ownedArgusEntities.ContainsByPredicate([entity](const FOwnedArgusEntity& ownedEntity)
 	{
-		return ownedEntity.m_entityId == entityId;
+		return ownedEntity.m_entity == entity;
 	}))
 	{
 		return false;
 	}
 
 	FOwnedArgusEntity& ownedEntity = m_ownedArgusEntities.AddDefaulted_GetRef();
-	ownedEntity.m_entityId = entityId;
+	ownedEntity.m_entity = entity;
 	ownedEntity.m_boundActor = boundActor;
-	BuildEntityIdentitySnapshot(entity, ownedEntity.m_identitySnapshot);
 	BuildFullEntitySnapshot(entity, ownedEntity.m_creationFullStateSnapshot);
-	return !ownedEntity.m_identitySnapshot.IsEmpty() && !ownedEntity.m_creationFullStateSnapshot.IsEmpty();
+	return !ownedEntity.m_creationFullStateSnapshot.IsEmpty();
 }
 
 bool AArgusFunctionalTest::FinalizeOwnedArgusEntityIdentity(ArgusEntity entity)
@@ -421,18 +365,17 @@ bool AArgusFunctionalTest::FinalizeOwnedArgusEntityIdentity(ArgusEntity entity)
 		return false;
 	}
 
-	FOwnedArgusEntity* ownedEntity = m_ownedArgusEntities.FindByPredicate([entityId = entity.GetId()](const FOwnedArgusEntity& candidate)
+	FOwnedArgusEntity* ownedEntity = m_ownedArgusEntities.FindByPredicate([entity](const FOwnedArgusEntity& candidate)
 	{
-		return candidate.m_entityId == entityId;
+		return candidate.m_entity == entity;
 	});
 	if (!ownedEntity)
 	{
 		return false;
 	}
 
-	BuildEntityIdentitySnapshot(entity, ownedEntity->m_identitySnapshot);
 	BuildFullEntitySnapshot(entity, ownedEntity->m_creationFullStateSnapshot);
-	return !ownedEntity->m_identitySnapshot.IsEmpty() && !ownedEntity->m_creationFullStateSnapshot.IsEmpty();
+	return !ownedEntity->m_creationFullStateSnapshot.IsEmpty();
 }
 
 void AArgusFunctionalTest::StopTrackingOwnedArgusEntity(ArgusEntity entity)
@@ -442,31 +385,10 @@ void AArgusFunctionalTest::StopTrackingOwnedArgusEntity(ArgusEntity entity)
 		return;
 	}
 
-	m_ownedArgusEntities.RemoveAll([entityId = entity.GetId()](const FOwnedArgusEntity& ownedEntity)
+	m_ownedArgusEntities.RemoveAll([entity](const FOwnedArgusEntity& ownedEntity)
 	{
-		return ownedEntity.m_entityId == entityId;
+		return ownedEntity.m_entity == entity;
 	});
-}
-
-bool AArgusFunctionalTest::CaptureEntityIdentitySnapshot(ArgusEntity entity, TArray<uint8>& outSnapshot) const
-{
-	if (m_argusSystemsQuiescenceDepth <= 0)
-	{
-		return false;
-	}
-	return BuildEntityIdentitySnapshot(entity, outSnapshot);
-}
-
-bool AArgusFunctionalTest::DoesEntityMatchIdentitySnapshot(uint16 entityId, const TArray<uint8>& identitySnapshot) const
-{
-	if (m_argusSystemsQuiescenceDepth <= 0 || !ArgusEntity::DoesEntityExist(entityId))
-	{
-		return false;
-	}
-
-	TArray<uint8> currentIdentitySnapshot;
-	return BuildEntityIdentitySnapshot(ArgusEntity::RetrieveEntity(entityId), currentIdentitySnapshot) &&
-		currentIdentitySnapshot == identitySnapshot;
 }
 
 void AArgusFunctionalTest::DestroyOwnedArgusEntities()
@@ -483,32 +405,23 @@ void AArgusFunctionalTest::DestroyOwnedArgusEntities()
 		return;
 	}
 
-	TArray<FOwnedArgusEntity> unresolvedOwnedEntities;
 	for (const FOwnedArgusEntity& ownedEntity : m_ownedArgusEntities)
 	{
-		if (!ArgusEntity::DoesEntityExist(ownedEntity.m_entityId))
+		if (!ownedEntity.m_entity)
 		{
 			continue;
 		}
 
-		if (!DoesEntityMatchIdentitySnapshot(ownedEntity.m_entityId, ownedEntity.m_identitySnapshot))
-		{
-			AddError(FString::Printf(TEXT("Argus Functional Test refused to destroy entity %u because its creation identity no longer matches."), ownedEntity.m_entityId));
-			unresolvedOwnedEntities.Add(ownedEntity);
-			continue;
-		}
-
-		ArgusEntity entityToDestroy = ArgusEntity::RetrieveEntity(ownedEntity.m_entityId);
+		ArgusEntity entityToDestroy = ownedEntity.m_entity;
 		FOwnedArgusEntityCleanupReceipt& receipt = m_lastOwnedEntityCleanupReceipts.AddDefaulted_GetRef();
-		receipt.m_entityId = ownedEntity.m_entityId;
-		receipt.m_identitySnapshot = ownedEntity.m_identitySnapshot;
+		receipt.m_entity = ownedEntity.m_entity;
 		receipt.m_creationFullStateSnapshot = ownedEntity.m_creationFullStateSnapshot;
 		BuildFullEntitySnapshot(entityToDestroy, receipt.m_preDestroyFullStateSnapshot);
 
 		if (AArgusActor* boundActor = ownedEntity.m_boundActor.Get())
 		{
 			ArgusEntity actorEntity = boundActor->GetEntity();
-			if (actorEntity && actorEntity.GetId() == ownedEntity.m_entityId)
+			if (actorEntity == ownedEntity.m_entity)
 			{
 				boundActor->SetEntity(ArgusEntity::k_emptyEntity);
 			}
@@ -519,15 +432,16 @@ void AArgusFunctionalTest::DestroyOwnedArgusEntities()
 		(
 			LogTemp,
 			Display,
-			TEXT("ARGUS_OWNED_ENTITY_CLEANUP id=%u creation_hash=%08x pre_destroy_hash=%08x destroyed=%s"),
-			receipt.m_entityId,
+			TEXT("ARGUS_OWNED_ENTITY_CLEANUP id=%u generation=%u creation_hash=%08x pre_destroy_hash=%08x destroyed=%s"),
+			receipt.m_entity.GetId(),
+			receipt.m_entity.GetGeneration(),
 			HashFullEntityState(receipt.m_creationFullStateSnapshot),
 			HashFullEntityState(receipt.m_preDestroyFullStateSnapshot),
-			ArgusEntity::DoesEntityExist(receipt.m_entityId) ? TEXT("false") : TEXT("true")
+			receipt.m_entity ? TEXT("false") : TEXT("true")
 		);
 	}
 
-	m_ownedArgusEntities = MoveTemp(unresolvedOwnedEntities);
+	m_ownedArgusEntities.Reset();
 	EndArgusSystemsQuiescence(window);
 }
 

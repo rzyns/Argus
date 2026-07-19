@@ -28,8 +28,7 @@ protected:
 
 	struct FOwnedArgusEntityCleanupReceipt
 	{
-		uint16 m_entityId = 0u;
-		TArray<uint8> m_identitySnapshot;
+		ArgusEntity m_entity = ArgusEntity::k_emptyEntity;
 		TArray<uint8> m_creationFullStateSnapshot;
 		TArray<uint8> m_preDestroyFullStateSnapshot;
 	};
@@ -62,8 +61,6 @@ protected:
 	bool TrackOwnedArgusEntity(ArgusEntity entity, AArgusActor* boundActor);
 	bool FinalizeOwnedArgusEntityIdentity(ArgusEntity entity);
 	void StopTrackingOwnedArgusEntity(ArgusEntity entity);
-	bool CaptureEntityIdentitySnapshot(ArgusEntity entity, TArray<uint8>& outSnapshot) const;
-	bool DoesEntityMatchIdentitySnapshot(uint16 entityId, const TArray<uint8>& identitySnapshot) const;
 	const TArray<FOwnedArgusEntityCleanupReceipt>& GetLastOwnedEntityCleanupReceipts() const { return m_lastOwnedEntityCleanupReceipts; }
 	void SetMinimumSecondsPerTestStep(float secondsPerTestStep);
 
@@ -77,9 +74,8 @@ protected:
 private:
 	struct FOwnedArgusEntity
 	{
-		uint16 m_entityId = 0u;
+		ArgusEntity m_entity = ArgusEntity::k_emptyEntity;
 		TWeakObjectPtr<AArgusActor> m_boundActor = nullptr;
-		TArray<uint8> m_identitySnapshot;
 		TArray<uint8> m_creationFullStateSnapshot;
 	};
 
@@ -91,6 +87,7 @@ private:
 
 	TArray<FOwnedArgusEntity> m_ownedArgusEntities;
 	TArray<FOwnedArgusEntityCleanupReceipt> m_lastOwnedEntityCleanupReceipts;
+	TWeakObjectPtr<AGameModeBase> m_argusSystemsDriver = nullptr;
 	float m_minimumSecondsForCurrentTestStep = 0.0f;
 	int32 m_argusSystemsQuiescenceDepth = 0;
 	bool m_isArgusTestContextActive = false;
