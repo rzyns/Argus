@@ -31,12 +31,18 @@ public:
 	float m_successDistance = 0.0f;
 
 protected:
+	virtual void    PrepareTest()					override;
+	virtual bool    IsReady_Implementation()		override;
+	virtual void    OnTimeout()					override;
 	virtual bool    DidArgusFunctionalTestFail()	override;
 	virtual bool    DidCurrentTestStepSucceed()		override;
 	virtual void    StartNextTestStep()				override;
 	virtual uint8   GetTotalNumTestSteps()			override	{ return k_totalNumSteps; }
 
 private:
+	void EnsureArgusActorEntityBindings();
+	bool UpdateReadinessFailureMessage();
+
 	void StartNavigationToLocationTestStep();
 	void StartNavigationToEntityTestStep();
 	void StartNavigationThroughWaypointsTestStep();
@@ -48,4 +54,5 @@ private:
 	FVector m_waypoint0 = FVector::ZeroVector;
 	FVector m_waypoint1 = FVector::ZeroVector;
 	FVector m_waypoint2 = FVector::ZeroVector;
+	FString m_fixtureSetupFailureMessage = FString();
 };
